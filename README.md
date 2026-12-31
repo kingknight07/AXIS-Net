@@ -2,7 +2,7 @@
 
 **Adaptive-Exit, Inter-Hemispheric Symmetry Network for Resource-Efficient Alzheimer’s MRI Slice-Level Staging**
 
-[Original AXIS-Net notebook and training logs](axisnet.ipynb) ? [Training script](alzheimer_axis_kaggle.py) · [Dataset](https://huggingface.co/datasets/Falah/Alzheimer_MRI) · [Seed-level results](results.csv) · [Experiment guide](EXPERIMENTS.md)
+[AXIS-Net notebook and training logs](axisnet.ipynb) · [Training script](alzheimer_axis_kaggle.py) · [Dataset](https://huggingface.co/datasets/Falah/Alzheimer_MRI) · [Seed-level results](results.csv) · [Experiment guide](EXPERIMENTS.md)
 
 Can an MRI classifier skip the last stages of EfficientNet-B0 on confident predictions? Across five seeds, AXIS-Net routed **85.3%** of test slices through its first exit on average. Mean accuracy fell by **0.03 percentage points** compared with full-depth inference.
 
@@ -38,7 +38,7 @@ In a separate **64-slice CPU benchmark**, mean latency fell from 47.65 to 37.98 
 
 ## Train AXIS-Net
 
-Open [axisnet.ipynb](axisnet.ipynb) to inspect the original five-seed run and its output. To repeat it on Kaggle, enable GPU acceleration and Internet access, then run the AXIS-Net cell. The Python script below contains the same code.
+Open [axisnet.ipynb](axisnet.ipynb) to inspect the refactored code alongside the original five-seed training logs. To repeat it on Kaggle, enable GPU acceleration and Internet access, then run the AXIS-Net cell. The Python script below contains the same code.
 
 ### Local setup
 

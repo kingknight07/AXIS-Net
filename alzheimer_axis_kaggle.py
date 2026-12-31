@@ -1,37 +1,13 @@
 #!/usr/bin/env python3
-"""AXIS-Net for Alzheimer MRI staging  (study pipeline, v5; also keeps the v4 SORT / TADPOLE code paths).
+"""Train and evaluate AXIS-Net on axial MRI slices.
 
-Why AXIS-Net (evidence from the v4 Kaggle run, 5 seeds, official Falah test set):
-  * the full ImageNet EfficientNet-B0 was the best model (98.34% acc); cutting it at stride 16 lost ~1.8 pp, and the
-    randomly initialised SORT core on top added nothing (and added seed variance);
-  -> AXIS keeps the WHOLE pretrained backbone and adds only parts that start as an exact no-op.
+The default run uses the official Falah split and seeds 42 through 46.
+Each seed gets its own validation split for early stopping and exit calibration.
+For paired comparisons, pass a previous SORT run with --baseline-results.
+Without its predictions, comparisons are limited to the recorded seed scores.
 
-AXIS-Net = Adaptive-eXit, Inter-hemispheric-Symmetry network
-  backbone  ImageNet EfficientNet-B0 (same weights as the B0 baseline), stochastic depth 0.1
-  heads     two exits: after the stride-16 stage (112 ch) and at the end (1280 ch). Each exit = GAP + linear (exactly
-            the baseline head) PLUS a symmetry-aware attention-pooling branch whose output layer is ZERO-initialised:
-            K learned queries attend over the feature map; the attention logits get an extra learned term from the
-            left-right asymmetry map |g - mirror(g)| (inter-hemispheric asymmetry). At initialisation AXIS == B0.
-  training  class-weighted CE with label smoothing at both exits + self-distillation (final exit teaches the early
-            exit, KL at T = 2) + Sharpness-Aware Minimisation (SAM, rho 0.05) + EMA; same data / augmentation /
-            epochs / early stopping as every baseline
-  inference full depth (final exit, or the mean of both exits if that is better on VALIDATION); optional early exit:
-            a slice leaves at the stride-16 exit when its confidence >= tau, tau = the smallest value that loses no
-            validation accuracy / macro-F1 -> real CPU latency saving on easy slices
-
-Default run: ONLY AXIS on MRI, 5 seeds. Baseline numbers come from the previous v4 run:
-  --baseline-results <dir of the v4 run, e.g. /kaggle/input/<dataset-made-from-v4-output>/sort_results>
-      -> full paired statistics (hierarchical bootstrap, per-class CIs, McNemar, Friedman) against every baseline,
-         after verifying that the test set and every seed's train/val split are identical;
-  without it the per-seed numbers of the v4 log (embedded below) give seed-paired tests only.
-Controls for the paper (run later, same seeds): --mri-models AXIS,B0-recipe,AXIS-noAttn,AXIS-noSD,AXIS-noSAM
-  (B0-recipe = plain EfficientNet-B0 trained with the AXIS recipe: shows how much is architecture vs recipe).
-
-Kaggle (GPU T4 x2, Internet ON):
-    !python alzheimer_axis_kaggle.py --baseline-results /kaggle/input/<v4-output>/sort_results
-    !python alzheimer_axis_kaggle.py --self-test              (synthetic data, CPU, no downloads)
-Research code; not for diagnosis or clinical decision support.
-"""
+Run with --help for baseline models, ablations and TADPOLE options.
+Research use only."""
 import argparse
 import copy
 import hashlib
@@ -54,10 +30,9 @@ import warnings
 from collections import Counter
 from pathlib import Path
 
-# AXIS_KAGGLE_SCRIPT_MARKER_V5  (used to recognise this file when worker processes are launched)
-# If you PASTE this script into a notebook cell, put command-line options here, e.g.
-#   NOTEBOOK_ARGS = '--tadpole-csv /kaggle/input/tadpole/TADPOLE_D1_D2.csv'
+# Notebook runs read these options instead of the kernel arguments.
 NOTEBOOK_ARGS = ''
+# Workers look for this marker when recovering the source cell.
 SCRIPT_MARKER = 'AXIS_KAGGLE_SCRIPT_MARKER_V5'
 
 _PKG = {'torch': 'torch', 'torchvision': 'torchvision', 'timm': 'timm>=1.0.12', 'sklearn': 'scikit-learn',
@@ -98,7 +73,7 @@ TASKS = ('mri', 'tadpole_full', 'tadpole_bio')
 TASK_TITLE = {'mri': 'MRI slices', 'tadpole_full': 'TADPOLE - full features (incl. cognitive tests)',
               'tadpole_bio': 'TADPOLE - biomarkers + demographics only (no cognitive tests)'}
 
-# module-level class scheme of the ACTIVE task (configure_task switches it; every process calls it per job)
+# Each worker sets the label mapping before starting a job.
 TASK = {'name': None, 'modality': None}
 CLASSES, NC = MRI4, 4
 ORD_RANK = np.array([2, 3, 0, 1])   # severity rank of each class index
@@ -124,7 +99,7 @@ def configure_task(task, merge=False):
     NC = len(CLASSES)
 
 
-def short_cls(c):
+def short_label(c):
     return {'Mild Demented': 'Mild', 'Moderate Demented': 'Moderate', 'Non Demented': 'Non',
             'Very Mild Demented': 'VeryMild', 'Mild+Moderate Demented': 'Mild+Mod'}.get(c, c)
 
@@ -168,7 +143,7 @@ def is_sort(m): return m.startswith('SORT')
 def is_axis(m): return m.startswith('AXIS') or m == 'B0-recipe'
 
 
-def proposed_of(models):
+def select_proposed_model(models):
     return 'AXIS' if 'AXIS' in models else ('SORT' if 'SORT' in models else None)
 
 
@@ -392,7 +367,7 @@ def models_for(a, task):
     return lst
 
 
-# ============================================================================= MRI data
+# MRI data
 IMG_EXT = {'.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff'}
 POP8 = np.array([bin(i).count('1') for i in range(256)], dtype=np.uint8)
 
@@ -400,7 +375,7 @@ POP8 = np.array([bin(i).count('1') for i in range(256)], dtype=np.uint8)
 def canonical(x): return ''.join(c for c in str(x).lower() if c.isalnum())
 
 
-def label_to_int4(label):
+def parse_four_class_label(label):
     """Folder / label name -> 4-class MRI index (Mild 0, Moderate 1, Non 2, Very Mild 3)."""
     s = canonical(label)
     if s in ('0', '1', '2', '3'):
@@ -416,13 +391,13 @@ def label_to_int4(label):
     raise ValueError(f'Unrecognised label {label!r}')
 
 
-def to_scheme(k4): return MERGE4TO3[k4] if MERGE else k4
+def map_class_index(k4): return MERGE4TO3[k4] if MERGE else k4
 
 
-def label_to_int(label): return to_scheme(label_to_int4(label))
+def label_to_int(label): return map_class_index(parse_four_class_label(label))
 
 
-def open_gray(path):
+def load_grayscale(path):
     with Image.open(path) as src:
         return ImageOps.exif_transpose(src).convert('L')
 
@@ -520,7 +495,7 @@ def natural_key(s):
 def class_from_path(path, root):
     for part in reversed(path.relative_to(root).parts[:-1]):
         try:
-            return label_to_int4(part)
+            return parse_four_class_label(part)
         except ValueError:
             continue
     raise ValueError(f'No class folder above {path} (expected e.g. "Non Demented", "Mild Dementia", ...)')
@@ -572,13 +547,13 @@ def scan_dir(root, regex, cap):
     return root, items
 
 
-def iter_sources(spec):
+def iter_mri_samples(spec):
     """Yield (uid, label, patient_id or None, PIL grayscale)."""
     kind, name = spec['kind'], spec['name']
     if kind == 'dir':
         root, items = scan_dir(spec['dir'], spec['regex'], spec['cap'])
         for p, lab, pid in items:
-            yield f'{name}:{p.relative_to(root).as_posix()}', to_scheme(lab), pid, open_gray(p)
+            yield f'{name}:{p.relative_to(root).as_posix()}', map_class_index(lab), pid, load_grayscale(p)
         return
     if kind == 'manifest':
         df = pd.read_csv(spec['manifest'], dtype=str, keep_default_na=False)
@@ -592,7 +567,7 @@ def iter_sources(spec):
             pid = row.patient_id.strip() if 'patient_id' in df.columns else ''
             if not pid and not spec['pid_optional']:
                 raise ValueError(f'Missing patient ID on manifest row {i}')
-            yield f'{name}:{i:06d}', label_to_int(row.label), pid or None, open_gray(path)
+            yield f'{name}:{i:06d}', label_to_int(row.label), pid or None, load_grayscale(path)
         return
     ensure(['datasets'])
     from datasets import load_dataset
@@ -607,12 +582,12 @@ def iter_sources(spec):
             lab = int(ex['label'])
             if lab not in range(4):
                 raise ValueError(f'Bad label {lab} at {sp}:{i}')
-            yield f'{sp}_{i:05d}', to_scheme(lab), None, ImageOps.exif_transpose(ex['image']).convert('L')
+            yield f'{sp}_{i:05d}', map_class_index(lab), None, ImageOps.exif_transpose(ex['image']).convert('L')
 
 
 def build_records(spec, size):
     recs = []
-    for uid, label, pid, gray in iter_sources(spec):
+    for uid, label, pid, gray in iter_mri_samples(spec):
         exact, ph, thumb = fingerprints(gray)
         img = np.asarray(gray.resize((size, size), Image.Resampling.BILINEAR), dtype=np.uint8).copy()
         recs.append({'uid': uid, 'label': label, 'pid': pid, 'sha256': exact, 'phash': ph, 'thumb': thumb, 'img': img})
@@ -623,7 +598,7 @@ def build_records(spec, size):
     return recs
 
 
-def near_pairs(ha, ta, hb, tb, upper_only, a):
+def find_near_duplicates(ha, ta, hb, tb, upper_only, a):
     nb = len(hb)
     if len(ha) == 0 or nb == 0:
         return
@@ -676,7 +651,7 @@ def audit_and_group(records, has_pid, out, a, tag='main'):
     informative = th.reshape(len(kept), -1).std(axis=1) >= a.near_min_std
     cand = np.nonzero(informative)[0]
     nd_rows, n_links, n_conf = [], 0, 0
-    for i, j, mse in near_pairs(ph[cand], th[cand], ph[cand], th[cand], True, a):
+    for i, j, mse in find_near_duplicates(ph[cand], th[cand], ph[cand], th[cand], True, a):
         ii, jj = int(cand[i]), int(cand[j])
         x, y = kept[ii], kept[jj]
         n_links += 1
@@ -726,7 +701,7 @@ def remove_external_overlap(ext, ext_aux, main_aux, a, out):
         elif ext_aux['pid_kept'][i] is not None and ext_aux['pid_kept'][i] in main_aux['pids']:
             reason[i] = 'patient ID also in the main dataset'
     ce, cm = np.nonzero(ext_aux['informative'])[0], np.nonzero(main_aux['informative'])[0]
-    for i, j, mse in near_pairs(ext_aux['ph'][ce], ext_aux['th'][ce], main_aux['ph'][cm], main_aux['th'][cm], False, a):
+    for i, j, mse in find_near_duplicates(ext_aux['ph'][ce], ext_aux['th'][ce], main_aux['ph'][cm], main_aux['th'][cm], False, a):
         reason.setdefault(int(ce[i]), 'near-duplicate of a main-dataset image')
     bad = {ext.group[i] for i in reason}
     drop = np.array([g in bad for g in ext.group])
@@ -741,7 +716,7 @@ def remove_external_overlap(ext, ext_aux, main_aux, a, out):
     return ext.subset(kept), {'flagged': len(reason), 'removed_images': int(drop.sum())}
 
 
-# ============================================================================= TADPOLE
+# TADPOLE
 COG_PAT = re.compile(r'^(CDR|ADAS|MMSE|RAVLT|FAQ|MOCA|Ecog|LDELTOTAL|DIGITSCOR|TRABSCOR|mPACC|LOGIMEM|NPI|GDS)', re.I)
 META_PAT = re.compile(
     r'(^RID$|^PTID$|^VISCODE|^SITE$|^D[1-4]$|COLPROT|ORIGPROT|EXAMDATE|DATE|STAMP|VERSION|UID|FLDSTRENG|STATUS|QC|'
@@ -875,7 +850,7 @@ def select_tad_features(F, mode, trainval, a):
     return chosen, {c: float(cov[c]) for c in chosen}
 
 
-# ============================================================================= splits
+# Splits
 def check_split(parts, data, n_total=None):
     for name, ix in parts.items():
         cnt = np.bincount(data.label[ix], minlength=NC)
@@ -907,7 +882,7 @@ def grouped_test_fold(y, g, split_seed):
     return trval, test
 
 
-def val_splits(data, trval, test, seeds, val_frac):
+def make_validation_splits(data, trval, test, seeds, val_frac):
     y, g = data.label, data.group
     n0 = max(2, int(round(1.0 / val_frac)))
     splits = {}
@@ -959,7 +934,7 @@ def split_table(data, parts):
     return pd.DataFrame(rows)
 
 
-# ============================================================================= task preparation (main process)
+# Task preparation (main process)
 def task_dir(out, task):
     d = out / task
     d.mkdir(parents=True, exist_ok=True)
@@ -992,7 +967,7 @@ def prepare_mri(a, out):
     else:
         trval, test = grouped_test_fold(data.label, data.group, a.split_seed)
         info['split'] = 'ONE fixed grouped 20% test fold; grouped validation fraction of the rest per seed'
-    splits = val_splits(data, trval, test, a.seed_list, a.val_frac)
+    splits = make_validation_splits(data, trval, test, a.seed_list, a.val_frac)
     data.save(d / 'prepared.npz')
     save_splits(d / 'splits.npz', splits)
     ext_info = None
@@ -1018,7 +993,7 @@ def prepare_tadpole(a, out, tasks):
     Fall, y, groups, uid, info = load_tadpole_table(a.tadpole_csv, a.tad_baseline_only)
     tmp = TabData(np.zeros((len(y), 1), np.float32), y, groups, uid, np.array(['x']), np.array(['x']))
     trval, test = grouped_test_fold(y, groups, a.split_seed)
-    splits = val_splits(tmp, trval, test, a.seed_list, a.val_frac)
+    splits = make_validation_splits(tmp, trval, test, a.seed_list, a.val_frac)
     res = {}
     for task in tasks:
         mode = task.split('_')[1]
@@ -1055,12 +1030,12 @@ def load_task(out, task, a):
     return data, splits, ext
 
 
-# ============================================================================= models
+# Models
 MODEL_CFG_KEYS = ('sort_stem', 'sort_dim', 'sort_tab_dim', 'sort_heads', 'keep', 'sort_experts', 'image_size',
                   'axis_backbone', 'exit_stage', 'drop_path', 'attn_queries')
 
 
-def model_cfg(a): return {k: getattr(a, k) for k in MODEL_CFG_KEYS}
+def model_config(a): return {k: getattr(a, k) for k in MODEL_CFG_KEYS}
 
 
 def gn_groups(h): return next(g for g in (8, 4, 2, 1) if h % g == 0)
@@ -1069,7 +1044,7 @@ def gn_groups(h): return next(g for g in (8, 4, 2, 1) if h % g == 0)
 def param_count(m): return sum(p.numel() for p in m.parameters())
 
 
-def fix_bn_momentum(model):
+def adjust_batchnorm_momentum(model):
     """Some ImageNet ports (e.g. torchvision MNASNet) ship BN momentum ~3e-4: running statistics then never adapt to
     MRI intensities and eval-mode predictions collapse. Normalise every BN to momentum 0.1."""
     n = 0
@@ -1393,12 +1368,11 @@ class ImageBaseline(nn.Module):
 
 
 class SAPHead(nn.Module):
-    """Symmetry-aware Attention-Pooling exit head.
-    out = Linear(Dropout(GAP(f)))                                      <- exactly the baseline classifier
-        + Linear0(Dropout([attention-pooled tokens of K queries]))     <- Linear0 is ZERO-initialised
-    attention logits(k, h, w) = <q_k, g(h, w)> / sqrt(d) + beta_k * asym(h, w),
-    g = SiLU(BN(1x1 conv f)), asym(h, w) = mean_c |g(c, h, w) - g(c, h, W-1-w)| (left-right asymmetry), beta_k init 0.
-    With attn=False only the GAP branch exists (ablation)."""
+    """Add a learned symmetry correction to the global average pooling logits.
+
+    Each query weighs the difference between a location and its reflection.
+    The zero-initialized projection keeps the initial logits equal to the
+    pooled classifier output."""
 
     def __init__(self, c, nc, d, K=4, drop=0.2, attn=True):
         super().__init__()
@@ -1431,9 +1405,10 @@ class SAPHead(nn.Module):
 
 
 class AXISNet(nn.Module):
-    """Full ImageNet EfficientNet (same weights as the baseline) + two SAP exits (stride 16 and final).
-    Training: both exits supervised; the final exit distils into the early one. Inference: full depth (final exit or the
-    mean of both, chosen on validation) or confidence-based early exit (batch size 1, exit_tau set)."""
+    """EfficientNet with a stride-16 classifier and a final classifier.
+
+    Training evaluates both heads. At inference, a single slice can skip the
+    remaining blocks when the first head reaches the calibrated threshold."""
     modality = 'image'
     ordinal = False
 
@@ -1512,7 +1487,7 @@ def build_model(task, name, cfg, meta, pretrained=True):
         m = TabMLP(NC, meta['n_features'])
     else:
         m = TabTransformer(NC, meta['n_features'], cfg, name)
-    m.bn_fixed = fix_bn_momentum(m)
+    m.bn_fixed = adjust_batchnorm_momentum(m)
     return m
 
 
@@ -1542,15 +1517,15 @@ def count_flops(model, example):
         return float('nan')
 
 
-# ============================================================================= metrics
-def confusion_np(y, pred):
+# Metrics
+def confusion_matrix_np(y, pred):
     return np.bincount(np.asarray(y) * NC + np.asarray(pred), minlength=NC * NC).reshape(NC, NC).astype(np.float64)
 
 
 def class_keys():
     ks = []
     for c in CLASSES:
-        s = short_cls(c)
+        s = short_label(c)
         ks += [f'P|{s}', f'R|{s}', f'S|{s}', f'F1|{s}', f'OA|{s}']
     return ks
 
@@ -1561,7 +1536,7 @@ METRIC_NAME = {'f1': 'Macro-F1', 'acc': 'Accuracy', 'bacc': 'Balanced accuracy',
                'spec': 'Screening specificity', 'mprec': 'Macro precision', 'mspec': 'Macro specificity'}
 
 
-def cm_metrics(cm):
+def metrics_from_confusion_matrix(cm):
     """All count-based metrics from confusion matrices [..., K, K] (rows = truth). Macro averages use the classes
     present in the truth (needed for bootstrap resamples and external sets that lack a class)."""
     cm = np.asarray(cm, dtype=np.float64)
@@ -1603,7 +1578,7 @@ def cm_metrics(cm):
            'mprec': (prec * present).sum(-1) / npres,
            'mspec': np.nansum(np.where(present, spec, 0.0), -1) / npres}
     for k, cname in enumerate(CLASSES):
-        s = short_cls(cname)
+        s = short_label(cname)
         out[f'P|{s}'], out[f'R|{s}'], out[f'S|{s}'] = prec[..., k], rec[..., k], spec[..., k]
         out[f'F1|{s}'], out[f'OA|{s}'] = f1[..., k], oacc[..., k]
     return out
@@ -1621,17 +1596,17 @@ def ece_score(y, p, bins=15):
 
 
 def score(y, p):
-    """Point metrics of one prediction set: count metrics (cm_metrics) + probability metrics."""
+    """Point metrics of one prediction set: count metrics (metrics_from_confusion_matrix) + probability metrics."""
     y = np.asarray(y)
     p = np.clip(np.asarray(p, dtype=np.float64), 1e-12, 1.0)
     p = p / p.sum(1, keepdims=True)
-    cm = confusion_np(y, p.argmax(1))
-    m = {k: float(v) for k, v in cm_metrics(cm).items()}
+    cm = confusion_matrix_np(y, p.argmax(1))
+    m = {k: float(v) for k, v in metrics_from_confusion_matrix(cm).items()}
     auc = []
     for c in range(NC):
         pos = y == c
         v = float(roc_auc_score(pos, p[:, c])) if pos.any() and not pos.all() else float('nan')
-        m[f'AUC|{short_cls(CLASSES[c])}'] = v
+        m[f'AUC|{short_label(CLASSES[c])}'] = v
         auc.append(v)
     m['auroc'] = float(np.nanmean(auc)) if np.isfinite(auc).any() else float('nan')
     pos = y != NORMAL_IDX
@@ -1693,7 +1668,7 @@ class Stats:
             assert self.P[m].shape == (S, len(self.y)), f'prediction shape mismatch for {m}'
             for s in range(S):
                 np.add.at(gc[i, s], (inv, self.y * NC + self.P[m][s]), 1.0)
-        obs = cm_metrics(gc.sum(2).reshape(K, S, NC, NC))
+        obs = metrics_from_confusion_matrix(gc.sum(2).reshape(K, S, NC, NC))
         gcm = gc.transpose(2, 0, 1, 3).reshape(G, K * S * NC * NC)
         self.metrics = list(obs)
         self.obs = obs                                           # metric -> [K, S]
@@ -1705,7 +1680,7 @@ class Stats:
             draws = rng.integers(0, G, size=(nb, G)) + (np.arange(nb) * G)[:, None]
             mult = np.bincount(draws.ravel(), minlength=nb * G).reshape(nb, G).astype(np.float64)
             cmb = (mult @ gcm).reshape(nb, K, S, NC, NC)
-            for m, v in cm_metrics(cmb).items():
+            for m, v in metrics_from_confusion_matrix(cmb).items():
                 boot[m][lo:hi] = v
         sidx = rng.integers(0, S, size=(n_boot, S))[:, None, :]
         with warnings.catch_warnings():
@@ -1784,7 +1759,7 @@ def friedman(scores):
     return out
 
 
-# ============================================================================= training
+# Training
 def seed_all(seed, deterministic=False):
     random.seed(seed)
     np.random.seed(seed)
@@ -1978,7 +1953,7 @@ def predict(model, feed, idx, device, amp, bs, record=False):
     return (p, np.concatenate(depth) if depth else None, counts) if record else p
 
 
-def macro_f1(y, p): return float(cm_metrics(confusion_np(y, p.argmax(1)))['f1'])
+def macro_f1(y, p): return float(metrics_from_confusion_matrix(confusion_matrix_np(y, p.argmax(1)))['f1'])
 
 
 def nll(y, p): return float(-np.log(np.clip(p[np.arange(len(y)), y], 1e-12, 1)).mean())
@@ -2047,13 +2022,12 @@ class Ctx:
         return self.cache[task]
 
 
-def meta_of(task, data, a):
+def task_metadata(task, data, a):
     return {'n_features': int(data.X.shape[1]) if task != 'mri' else 0, 'merge': bool(a.merge_moderate)}
 
 
-def bn_health(model, feed, idx, device, amp, bs, y):
-    """Val macro-F1 when BatchNorm uses BATCH statistics instead of running statistics. A large gap to the normal
-    (eval) F1 means the running statistics are broken (the failure mode of some BN models in earlier runs)."""
+def f1_with_batch_stats(model, feed, idx, device, amp, bs, y):
+    """Measure validation macro-F1 with batch statistics to check for stale running estimates."""
     if not has_bn(model):
         return None
     m = copy.deepcopy(model)
@@ -2073,7 +2047,7 @@ def bn_health(model, feed, idx, device, amp, bs, y):
 
 
 @torch.inference_mode()
-def predict_exits(model, feed, idx, device, amp, bs):
+def predict_both_exits(model, feed, idx, device, amp, bs):
     """Probabilities of BOTH exits of an AXIS model (+ the final exit's attention map per sample, if any)."""
     model.eval()
     rec = getattr(model.h2, 'attn', False)
@@ -2097,17 +2071,19 @@ def predict_exits(model, feed, idx, device, amp, bs):
     return torch.cat(p1).cpu().numpy(), torch.cat(p2).cpu().numpy(), (np.concatenate(att) if att else None)
 
 
-def calibrate_exits(model, feed, va, yv, device, amp, bs):
-    """VALIDATION only: (1) full-depth rule = final exit, or the mean of both exits if that has higher val macro-F1;
-    (2) early-exit threshold tau = the smallest confidence at which exiting at stride 16 loses NO validation accuracy
-    and NO validation macro-F1 against the full-depth rule (1.01 = never exit)."""
-    p1, p2, _ = predict_exits(model, feed, va, device, amp, bs)
+def select_exit_policy(model, feed, va, yv, device, amp, bs):
+    """Choose the full-depth prediction rule and exit threshold on validation data.
+
+    Prefer the final head on ties. Accept the lowest threshold that preserves
+    both accuracy and macro-F1. A threshold above one disables early exits."""
+    p1, p2, _ = predict_both_exits(model, feed, va, device, amp, bs)
     pm = (p1 + p2) / 2
     f_final, f_mean = macro_f1(yv, p2), macro_f1(yv, pm)
     combine = 'mean' if f_mean > f_final + 1e-9 else 'final'
     pf = pm if combine == 'mean' else p2
     f_full, a_full = macro_f1(yv, pf), float((pf.argmax(1) == yv).mean())
     tau, frac = 1.01, 0.0
+    # Search from low to high so the first valid policy exits as often as possible.
     for t in (0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.93, 0.95, 0.97, 0.98, 0.99, 0.995, 0.999):
         use = p1.max(1) >= t
         pol = np.where(use[:, None], p1, pf)
@@ -2206,8 +2182,8 @@ def train_torch(ctx, task, name, seed):
         feed = TabFeed(z, mask, device, a.feature_dropout)
         epochs, patience, bs, lr = a.tab_epochs, a.tab_patience, a.tab_batch_size, a.tab_lr
     counts, w = class_weights(data.label[tr], a)
-    meta = meta_of(task, data, a)
-    model = build_model(task, name, model_cfg(a), meta, pretrained=not a.no_pretrained).to(device)
+    meta = task_metadata(task, data, a)
+    model = build_model(task, name, model_config(a), meta, pretrained=not a.no_pretrained).to(device)
     if img and feed.cl:
         model = model.to(memory_format=torch.channels_last)
     ema = ModelEMA(model, a.ema) if a.ema > 0 else None
@@ -2295,12 +2271,12 @@ def train_torch(ctx, task, name, seed):
     ev.load_state_dict(best)
     extra, cal = {}, None
     if axis and getattr(ev, 'h1', None) is not None:
-        cal = calibrate_exits(ev, feed, va, yv, device, ctx.amp, a.eval_batch_size)
+        cal = select_exit_policy(ev, feed, va, yv, device, ctx.amp, a.eval_batch_size)
         ev.combine, ev.exit_tau = cal['combine'], None
         extra = {'combine': cal['combine'], 'exit_tau': cal['tau']}
     ckpt.parent.mkdir(parents=True, exist_ok=True)
     tmp = ckpt.with_suffix('.tmp')
-    torch.save({'model': best, 'task': task, 'name': name, 'seed': seed, 'cfg': model_cfg(a), 'meta': meta,
+    torch.save({'model': best, 'task': task, 'name': name, 'seed': seed, 'cfg': model_config(a), 'meta': meta,
                 'best_epoch': best_ep, 'extra': extra,
                 'scaler': None if img else {'med': med.tolist(), 'scale': scale.tolist()}}, tmp)
     os.replace(tmp, ckpt)
@@ -2309,7 +2285,7 @@ def train_torch(ctx, task, name, seed):
     yt = data.label[te]
     metrics, cm = score(yt, pt)
     diag = {'bn_fixed': int(getattr(model, 'bn_fixed', 0))}
-    vf_bn = bn_health(ev, feed, va, device, ctx.amp, a.eval_batch_size, yv)
+    vf_bn = f1_with_batch_stats(ev, feed, va, device, ctx.amp, a.eval_batch_size, yv)
     if vf_bn is not None:
         diag['val_f1_eval'] = macro_f1(yv, pv)
         diag['val_f1_bn_batchstats'] = vf_bn
@@ -2333,7 +2309,7 @@ def train_torch(ctx, task, name, seed):
     if getattr(ev, 'sym', None) is not None:
         diag['sym_gamma_abs'] = float(ev.sym.gamma.detach().abs().mean())
     if axis:
-        p1t, p2t, att = predict_exits(ev, feed, te, device, ctx.amp, a.eval_batch_size)
+        p1t, p2t, att = predict_both_exits(ev, feed, te, device, ctx.amp, a.eval_batch_size)
         if att is not None:
             diag['attn_map_per_class'] = [att[yt == c].mean(0).round(5).tolist() if (yt == c).any() else None
                                           for c in range(NC)]
@@ -2352,7 +2328,7 @@ def train_torch(ctx, task, name, seed):
         if not a.no_tta:
             ptt = predict_tta(ev, feed, te, device, ctx.amp, a.eval_batch_size)
             mt, _ = score(yt, ptt)
-            diag['tta'] = {k: mt[k] for k in ['acc', 'f1', 'auroc'] + [f'F1|{short_cls(c)}' for c in CLASSES]}
+            diag['tta'] = {k: mt[k] for k in ['acc', 'f1', 'auroc'] + [f'F1|{short_label(c)}' for c in CLASSES]}
     ext = None
     if img and T['ext'] is not None:
         T['ext_feed'].cl = feed.cl
@@ -2379,7 +2355,7 @@ def train_torch(ctx, task, name, seed):
     jpath.parent.mkdir(parents=True, exist_ok=True)
     write_json(jpath, res)
     log(f'TEST [{task}] {name} s{seed}: acc={metrics["acc"]:.4f} F1={metrics["f1"]:.4f} AUROC={metrics["auroc"]:.4f} '
-        f'| per-class F1 ' + ' '.join(f'{short_cls(c)}={metrics["F1|" + short_cls(c)]:.3f}' for c in CLASSES)
+        f'| per-class F1 ' + ' '.join(f'{short_label(c)}={metrics["F1|" + short_label(c)]:.3f}' for c in CLASSES)
         + f' | best ep {best_ep} | {res["Minutes"]:.1f} min')
     if 'exit' in diag:
         e = diag['exit']
@@ -2500,7 +2476,7 @@ def run_job(ctx, task, name, seed):
     return train_torch(ctx, task, name, seed)
 
 
-# ============================================================================= workers / scheduling
+# Workers / scheduling
 def cuda_smoke_test():
     try:
         m = nn.Conv2d(3, 8, 3).cuda()
@@ -2513,7 +2489,7 @@ def cuda_smoke_test():
                            'On a P100 install an older CUDA build of torch or choose "GPU T4 x2".') from e
 
 
-def claim(claim_dir, tag):
+def try_claim_job(claim_dir, tag):
     try:
         os.close(os.open(os.path.join(claim_dir, tag + '.claim'), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
         return True
@@ -2521,10 +2497,10 @@ def claim(claim_dir, tag):
         return False
 
 
-def enc_jobs(jobs): return ','.join(f'{t}|{m}|{s}' for t, m, s in jobs)
+def encode_jobs(jobs): return ','.join(f'{t}|{m}|{s}' for t, m, s in jobs)
 
 
-def dec_jobs(s):
+def decode_jobs(s):
     out = []
     for item in s.split(','):
         if item.strip():
@@ -2535,7 +2511,7 @@ def dec_jobs(s):
 
 def worker_loop(ctx, jobs, claim_dir=None):
     for task, name, seed in jobs:
-        if claim_dir and not claim(claim_dir, f'{task}__{name}__{seed}'):
+        if claim_dir and not try_claim_job(claim_dir, f'{task}__{name}__{seed}'):
             continue
         run_job(ctx, task, name, seed)
 
@@ -2552,13 +2528,13 @@ def worker_main(a, out):
             cuda_smoke_test()
         ctx = Ctx(a, out, device)
         log(f'worker ready on {ctx.device_name} (amp={ctx.amp})')
-        worker_loop(ctx, dec_jobs(a.jobs), a.claim_dir)
+        worker_loop(ctx, decode_jobs(a.jobs), a.claim_dir)
     except BaseException:  # noqa: BLE001
         log('WORKER FAILED:\n' + traceback.format_exc())
         sys.exit(1)
 
 
-def n_workers_auto(a):
+def default_worker_count(a):
     if a.parallel > 0:
         return a.parallel
     return max(1, torch.cuda.device_count()) if torch.cuda.is_available() else 1
@@ -2590,7 +2566,7 @@ def script_path(out):
     return None
 
 
-def _pump(stream, fh):
+def _stream_worker_output(stream, fh):
     for line in iter(stream.readline, ''):
         print(line, end='', flush=True)
         if fh is not None:
@@ -2623,7 +2599,7 @@ def run_jobs(state, jobs, phase):
     if not todo:
         log(f'{phase}: all {len(jobs)} runs already finished (resume)')
         return
-    n = min(n_workers_auto(a), len(todo))
+    n = min(default_worker_count(a), len(todo))
     script = script_path(out) if n > 1 else None
     if n <= 1 or script is None:
         if n > 1:
@@ -2648,10 +2624,10 @@ def run_jobs(state, jobs, phase):
                 if n_gpu:
                     env['CUDA_VISIBLE_DEVICES'] = str(k % n_gpu)
                 cmd = [sys.executable, '-u', script, *a.argv, '--worker', '--worker-id', str(k), '--claim-dir',
-                       str(cdir), '--jobs', enc_jobs(todo), '--parallel', str(n)]
+                       str(cdir), '--jobs', encode_jobs(todo), '--parallel', str(n)]
                 procs.append(subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                               text=True, bufsize=1))
-            pumps = [threading.Thread(target=_pump, args=(p.stdout, _LOG['fh']), daemon=True) for p in procs]
+            pumps = [threading.Thread(target=_stream_worker_output, args=(p.stdout, _LOG['fh']), daemon=True) for p in procs]
             for t in pumps:
                 t.start()
             codes = [p.wait() for p in procs]
@@ -2669,7 +2645,7 @@ def run_jobs(state, jobs, phase):
                            f'See {out / "logs"}')
 
 
-# ============================================================================= edge benchmark (fresh CPU process)
+# Edge benchmark (fresh CPU process)
 EDGE_WORKER = r'''
 import sys, json, time, gc, resource, importlib.util
 script, ckpt, threads, runs, warm, inp, mode = sys.argv[1:8]
@@ -2825,8 +2801,8 @@ def edge_benchmark(a, out, task, name, data, test_idx, ckpt=None):
     return res
 
 
-# ============================================================================= analysis helpers
-def f(x, spec='.4f'):
+# Analysis helpers
+def fmt_number(x, spec='.4f'):
     try:
         if x is None or not np.isfinite(x):
             return 'n/a'
@@ -2835,25 +2811,25 @@ def f(x, spec='.4f'):
     return format(x, spec)
 
 
-def pct(x, d=2): return f(100 * x, f'.{d}f') if x is not None and np.isfinite(x) else 'n/a'
+def fmt_percent(x, d=2): return fmt_number(100 * x, f'.{d}f') if x is not None and np.isfinite(x) else 'n/a'
 
 
-def pm(m, s, spec='.4f'): return f'{f(m, spec)} ± {f(s, spec)}' if s is not None and np.isfinite(s) else f(m, spec)
+def fmt_mean_sd(m, s, spec='.4f'): return f'{fmt_number(m, spec)} ± {fmt_number(s, spec)}' if s is not None and np.isfinite(s) else fmt_number(m, spec)
 
 
-def pmp(m, s): return f'{pct(m)} ± {pct(s)}' if s is not None and np.isfinite(s) else pct(m)
+def fmt_percent_sd(m, s): return f'{fmt_percent(m)} ± {fmt_percent(s)}' if s is not None and np.isfinite(s) else fmt_percent(m)
 
 
-def cip(m, lo, hi): return f'{pct(m)} [{pct(lo)}, {pct(hi)}]'
+def fmt_percent_ci(m, lo, hi): return f'{fmt_percent(m)} [{fmt_percent(lo)}, {fmt_percent(hi)}]'
 
 
-def pp(x): return f'{100 * x:+.2f}' if x is not None and np.isfinite(x) else 'n/a'
+def fmt_point_change(x): return f'{100 * x:+.2f}' if x is not None and np.isfinite(x) else 'n/a'
 
 
-def pp_ci(m, lo, hi): return f'{pp(m)} [{pp(lo)}, {pp(hi)}]'
+def fmt_point_change_ci(m, lo, hi): return f'{fmt_point_change(m)} [{fmt_point_change(lo)}, {fmt_point_change(hi)}]'
 
 
-def pfmt(p):
+def fmt_p_value(p):
     if p is None or not np.isfinite(p):
         return 'n/a'
     return '<0.0001' if p < 1e-4 else f'{p:.4f}'
@@ -2894,7 +2870,7 @@ def model_colors(models):
     return {m: ('#d1342f' if m == _PROP['name'] else PALETTE[i % len(PALETTE)]) for i, m in enumerate(models)}
 
 
-# ============================================================================= per-task analysis
+# Per-task analysis
 def analyse_task(a, out, task, models, data, splits, info, edge):
     configure_task(task, a.merge_moderate)
     seeds = a.seed_list
@@ -2904,7 +2880,7 @@ def analyse_task(a, out, task, models, data, splits, info, edge):
     preds = {m: np.array([r['test_pred'] for r in R[m]], dtype=np.int64) for m in models}
     probs = {m: np.array([r['test_prob'] for r in R[m]], dtype=np.float64) for m in models}
     st = Stats(y, groups, preds, a.bootstrap, a.split_seed)
-    P = proposed_of(models)
+    P = select_proposed_model(models)
     _PROP['name'] = P or 'SORT'
     base = [m for m in models if role_of(task, m) == 'baseline']
     abl = [m for m in models if role_of(task, m) == 'ablation']
@@ -2920,7 +2896,7 @@ def analyse_task(a, out, task, models, data, splits, info, edge):
         v = [r['metrics'].get(key, float('nan')) for r in R[m]]
         return float(np.nanmean(v)), (float(np.nanstd(v, ddof=1)) if len(v) > 1 else float('nan'))
 
-    # ---- overall table
+    # overall table
     rows, overall = [], {}
     for m in models:
         acc, f1v = st.ci(m, 'acc'), st.ci(m, 'f1')
@@ -2938,29 +2914,29 @@ def analyse_task(a, out, task, models, data, splits, info, edge):
                'Minutes': float(np.mean([r['Minutes'] for r in R[m]])),
                'Best_epoch': [r['Best_epoch'] for r in R[m]]}
         overall[m] = rec
-        rows.append({'Model': (f'**{P} (proposed)**' if m == P else m), 'Val F1 %': pmp(val[m], float(np.std(
+        rows.append({'Model': (f'**{P} (proposed)**' if m == P else m), 'Val F1 %': fmt_percent_sd(val[m], float(np.std(
             [r['Val_MacroF1'] for r in R[m]], ddof=1)) if len(seeds) > 1 else float('nan')),
-            'Accuracy % [95% CI]': cip(acc[0], acc[1], acc[2]), 'Macro-F1 % [95% CI]': cip(f1v[0], f1v[1], f1v[2]),
-            'Acc sd': pct(acc[3]), 'Bal. acc %': pct(rec['BAcc'][0]), 'MCC': f(rec['MCC'][0]),
-            'Kappa': f(rec['Kappa'][0]), 'QWK': f(rec['QWK'][0]), 'AUROC': pm(*rec['AUROC']),
-            'ECE': f(rec['ECE'][0]), 'Brier': f(rec['Brier'][0])})
+            'Accuracy % [95% CI]': fmt_percent_ci(acc[0], acc[1], acc[2]), 'Macro-F1 % [95% CI]': fmt_percent_ci(f1v[0], f1v[1], f1v[2]),
+            'Acc sd': fmt_percent(acc[3]), 'Bal. acc %': fmt_percent(rec['BAcc'][0]), 'MCC': fmt_number(rec['MCC'][0]),
+            'Kappa': fmt_number(rec['Kappa'][0]), 'QWK': fmt_number(rec['QWK'][0]), 'AUROC': fmt_mean_sd(*rec['AUROC']),
+            'ECE': fmt_number(rec['ECE'][0]), 'Brier': fmt_number(rec['Brier'][0])})
     t_overall = pd.DataFrame(rows)
     eff_rows = []
     for m in models:
         o = overall[m]
         sk = m in SKLEARN_MODELS
-        eff_rows.append({'Model': m, 'Params (M)': ('n/a (trees)' if sk and m != 'LogReg' else f(o['Params'] / 1e6, '.3f')),
-                         'Active params (M)': '' if sk else f(o['Active'] / 1e6, '.3f'),
-                         'GFLOPs': f(o['FLOPs'] / 1e9, '.3f') if np.isfinite(o['FLOPs']) else 'n/a',
-                         'Size MiB': f(o['Size_MiB'], '.2f'), 'CPU 1-thr ms': f(o['CPU_1thr_ms'], '.2f'),
-                         'CPU all-thr ms': f(o['CPU_allthr_ms'], '.2f'), 'RAM MB': f(o['RAM_MB'], '.0f'),
-                         'Train min/run': f(o['Minutes'], '.1f')})
+        eff_rows.append({'Model': m, 'Params (M)': ('n/a (trees)' if sk and m != 'LogReg' else fmt_number(o['Params'] / 1e6, '.3f')),
+                         'Active params (M)': '' if sk else fmt_number(o['Active'] / 1e6, '.3f'),
+                         'GFLOPs': fmt_number(o['FLOPs'] / 1e9, '.3f') if np.isfinite(o['FLOPs']) else 'n/a',
+                         'Size MiB': fmt_number(o['Size_MiB'], '.2f'), 'CPU 1-thr ms': fmt_number(o['CPU_1thr_ms'], '.2f'),
+                         'CPU all-thr ms': fmt_number(o['CPU_allthr_ms'], '.2f'), 'RAM MB': fmt_number(o['RAM_MB'], '.0f'),
+                         'Train min/run': fmt_number(o['Minutes'], '.1f')})
     t_eff = pd.DataFrame(eff_rows)
 
-    # ---- per-class
+    # per-class
     long_rows = []
     order = [int(i) for i in np.argsort(ORD_RANK)]          # tables and figures in severity order
-    cls = [short_cls(CLASSES[i]) for i in order]
+    cls = [short_label(CLASSES[i]) for i in order]
     for m in models:
         for c, cname in zip(cls, [CLASSES[i] for i in order]):
             row = {'Model': m, 'Class': cname, 'Support': int((y == CLASSES.index(cname)).sum())}
@@ -2977,28 +2953,28 @@ def analyse_task(a, out, task, models, data, splits, info, edge):
         rows = []
         for m in models:
             d = per_class[per_class.Model == m]
-            rows.append({'Model': m, **{c: pmp(v, s) for c, v, s in zip(cls, d[lab], d[f'{lab}_sd'])}})
+            rows.append({'Model': m, **{c: fmt_percent_sd(v, s) for c, v, s in zip(cls, d[lab], d[f'{lab}_sd'])}})
         return pd.DataFrame(rows)
     t_pc = {lab: pc_table(lab) for lab in ('F1', 'Recall', 'Precision', 'Specificity', 'OvR_Accuracy')}
     rows = []
     for m in models:
         d = per_class[per_class.Model == m]
-        rows.append({'Model': m, **{c: pm(v, s) for c, v, s in zip(cls, d['AUROC'], d['AUROC_sd'])}})
+        rows.append({'Model': m, **{c: fmt_mean_sd(v, s) for c, v, s in zip(cls, d['AUROC'], d['AUROC_sd'])}})
     t_pc['AUROC'] = pd.DataFrame(rows)
     detail = []
     for m in [x for x in (P, best_base) if x]:
         d = per_class[per_class.Model == m]
         for _, r in d.iterrows():
             detail.append({'Model': m, 'Class': r.Class, 'n test': r.Support,
-                           'Precision % [CI]': cip(r.Precision, r.Precision_lo, r.Precision_hi),
-                           'Recall = class acc. % [CI]': cip(r.Recall, r.Recall_lo, r.Recall_hi),
-                           'Specificity % [CI]': cip(r.Specificity, r.Specificity_lo, r.Specificity_hi),
-                           'F1 % [CI]': cip(r.F1, r.F1_lo, r.F1_hi),
-                           'OvR accuracy % [CI]': cip(r.OvR_Accuracy, r.OvR_Accuracy_lo, r.OvR_Accuracy_hi),
-                           'AUROC': pm(r.AUROC, r.AUROC_sd)})
+                           'Precision % [CI]': fmt_percent_ci(r.Precision, r.Precision_lo, r.Precision_hi),
+                           'Recall = class acc. % [CI]': fmt_percent_ci(r.Recall, r.Recall_lo, r.Recall_hi),
+                           'Specificity % [CI]': fmt_percent_ci(r.Specificity, r.Specificity_lo, r.Specificity_hi),
+                           'F1 % [CI]': fmt_percent_ci(r.F1, r.F1_lo, r.F1_hi),
+                           'OvR accuracy % [CI]': fmt_percent_ci(r.OvR_Accuracy, r.OvR_Accuracy_lo, r.OvR_Accuracy_hi),
+                           'AUROC': fmt_mean_sd(r.AUROC, r.AUROC_sd)})
     t_detail = pd.DataFrame(detail)
 
-    # ---- comparisons
+    # comparisons
     comps = []
     if has_sort:
         for fam, others, metric in ((f'primary: {P} vs baselines (macro-F1)', base, 'f1'),
@@ -3015,25 +2991,25 @@ def analyse_task(a, out, task, models, data, splits, info, edge):
     if len(cdf):
         cdf.to_csv(out / task / 'comparisons.csv', index=False)
     t_comp = pd.DataFrame([{'Family': c['Family'].split(':')[0], f'{P} vs': c['B'],
-                            'Δ pp [hier. 95% CI]': pp_ci(c['mean_diff'], c['hier_lo'], c['hier_hi']),
-                            f'seeds {P}>other': f"{c['seed_wins']}/{c['S']}", "Cohen's dz": f(c['dz'], '.2f'),
-                            'p (paired t)': pfmt(c['t_p']), 'p (sign-flip)': pfmt(c['perm_p']),
-                            'p (Holm)': pfmt(c['p_holm']), 'Effect': c['Effect']} for c in comps])
+                            'Δ pp [hier. 95% CI]': fmt_point_change_ci(c['mean_diff'], c['hier_lo'], c['hier_hi']),
+                            f'seeds {P}>other': f"{c['seed_wins']}/{c['S']}", "Cohen's dz": fmt_number(c['dz'], '.2f'),
+                            'p (paired t)': fmt_p_value(c['t_p']), 'p (sign-flip)': fmt_p_value(c['perm_p']),
+                            'p (Holm)': fmt_p_value(c['p_holm']), 'Effect': c['Effect']} for c in comps])
     pcc = []
     if has_sort and best_base:
         for c in cls:
             r = st.compare(P, best_base, f'F1|{c}')
-            pcc.append({'Class': c, 'ΔF1 pp [hier. 95% CI]': pp_ci(r['mean_diff'], r['hier_lo'], r['hier_hi']),
+            pcc.append({'Class': c, 'ΔF1 pp [hier. 95% CI]': fmt_point_change_ci(r['mean_diff'], r['hier_lo'], r['hier_hi']),
                         f'seeds {P}>base': f"{r['seed_wins']}/{r['S']}",
                         'CI excludes 0': 'yes' if (r['hier_lo'] > 0 or r['hier_hi'] < 0) else 'no'})
             r2 = st.compare(P, best_base, f'R|{c}')
-            pcc[-1]['ΔRecall pp [CI]'] = pp_ci(r2['mean_diff'], r2['hier_lo'], r2['hier_hi'])
+            pcc[-1]['ΔRecall pp [CI]'] = fmt_point_change_ci(r2['mean_diff'], r2['hier_lo'], r2['hier_hi'])
     t_pcc = pd.DataFrame(pcc)
 
-    # ---- Friedman / Nemenyi
+    # Friedman / Nemenyi
     fr = {k: friedman({m: st.obs[k][st.k[m]] for m in models}) for k in ('f1', 'acc')} if len(models) >= 3 else {}
 
-    # ---- seed-ensembles + McNemar
+    # seed-ensembles + McNemar
     ens = {}
     for m in models:
         pe = probs[m].mean(0)
@@ -3046,12 +3022,12 @@ def analyse_task(a, out, task, models, data, splits, info, edge):
             mc.append({f'{P} vs': b, f'only {P} correct': bb, 'only other correct': cc, 'p (exact McNemar)': p})
         for r, ph in zip(mc, holm([r['p (exact McNemar)'] for r in mc])):
             r['p (Holm)'] = ph
-    t_mc = pd.DataFrame([{**r, 'p (exact McNemar)': pfmt(r['p (exact McNemar)']), 'p (Holm)': pfmt(r['p (Holm)'])}
+    t_mc = pd.DataFrame([{**r, 'p (exact McNemar)': fmt_p_value(r['p (exact McNemar)']), 'p (Holm)': fmt_p_value(r['p (Holm)'])}
                          for r in mc])
-    t_ens = pd.DataFrame([{'Model': m, 'Ensemble acc %': pct(ens[m]['acc']), 'Ensemble macro-F1 %': pct(ens[m]['f1'])}
+    t_ens = pd.DataFrame([{'Model': m, 'Ensemble acc %': fmt_percent(ens[m]['acc']), 'Ensemble macro-F1 %': fmt_percent(ens[m]['f1'])}
                           for m in models])
 
-    # ---- diagnostics
+    # diagnostics
     diag = {}
     for m in models:
         ds = [r['diag'] for r in R[m]]
@@ -3075,12 +3051,12 @@ def analyse_task(a, out, task, models, data, splits, info, edge):
         if ex:
             ea = [x['metrics']['acc'] for x in ex]
             ef = [x['metrics']['f1'] for x in ex]
-            ext_rows.append({'Model': m, 'External acc %': pmp(np.mean(ea), np.std(ea, ddof=1) if len(ea) > 1 else np.nan),
-                             'External macro-F1 %': pmp(np.mean(ef), np.std(ef, ddof=1) if len(ef) > 1 else np.nan),
-                             'Internal macro-F1 %': pct(overall[m]['F1'][0])})
+            ext_rows.append({'Model': m, 'External acc %': fmt_percent_sd(np.mean(ea), np.std(ea, ddof=1) if len(ea) > 1 else np.nan),
+                             'External macro-F1 %': fmt_percent_sd(np.mean(ef), np.std(ef, ddof=1) if len(ef) > 1 else np.nan),
+                             'Internal macro-F1 %': fmt_percent(overall[m]['F1'][0])})
     t_ext = pd.DataFrame(ext_rows)
 
-    # ---- AXIS inference modes
+    # AXIS inference modes
     t_axis = pd.DataFrame()
     if P == 'AXIS':
         ds = [r['diag'] for r in R['AXIS']]
@@ -3089,22 +3065,22 @@ def analyse_task(a, out, task, models, data, splits, info, edge):
 
         def ms(v):
             v = [x for x in v if x is not None and np.isfinite(x)]
-            return pmp(np.mean(v), np.std(v, ddof=1) if len(v) > 1 else float('nan')) if v else 'n/a'
+            return fmt_percent_sd(np.mean(v), np.std(v, ddof=1) if len(v) > 1 else float('nan')) if v else 'n/a'
         rows.append({'Inference mode': 'full depth (reported everywhere above)',
                      'Accuracy %': ms([r['metrics']['acc'] for r in R['AXIS']]),
                      'Macro-F1 %': ms([r['metrics']['f1'] for r in R['AXIS']]), 'Exit fraction': '0',
-                     'GFLOPs / image': f(np.mean([r['FLOPs'] for r in R['AXIS']]) / 1e9, '.3f')})
+                     'GFLOPs / image': fmt_number(np.mean([r['FLOPs'] for r in R['AXIS']]) / 1e9, '.3f')})
         if ex:
             rows.append({'Inference mode': 'final exit only', 'Accuracy %': ms([e['final_only_acc'] for e in ex]),
                          'Macro-F1 %': ms([e['final_only_f1'] for e in ex]), 'Exit fraction': '0',
-                         'GFLOPs / image': f(np.mean([e['flops_full'] for e in ex]) / 1e9, '.3f')})
+                         'GFLOPs / image': fmt_number(np.mean([e['flops_full'] for e in ex]) / 1e9, '.3f')})
             rows.append({'Inference mode': 'stride-16 exit only', 'Accuracy %': ms([e['exit1_acc'] for e in ex]),
                          'Macro-F1 %': ms([e['exit1_f1'] for e in ex]), 'Exit fraction': '1',
-                         'GFLOPs / image': f(np.mean([e['flops_exit1'] for e in ex]) / 1e9, '.3f')})
+                         'GFLOPs / image': fmt_number(np.mean([e['flops_exit1'] for e in ex]) / 1e9, '.3f')})
             rows.append({'Inference mode': 'early exit (tau chosen on validation)',
                          'Accuracy %': ms([e['test_acc_exit'] for e in ex]), 'Macro-F1 %': ms([e['test_f1_exit'] for e in ex]),
                          'Exit fraction': f"{np.mean([e['test_exit_frac'] for e in ex]):.2f}",
-                         'GFLOPs / image': f(np.mean([e['flops_expected_with_exit'] for e in ex]) / 1e9, '.3f')})
+                         'GFLOPs / image': fmt_number(np.mean([e['flops_expected_with_exit'] for e in ex]) / 1e9, '.3f')})
         tt = [d['tta'] for d in ds if 'tta' in d]
         if tt:
             rows.append({'Inference mode': 'TTA, 5 shifts (secondary; baselines had none)',
@@ -3119,7 +3095,7 @@ def analyse_task(a, out, task, models, data, splits, info, edge):
     else:
         X_exit_notes = ''
 
-    # ---- runs table (CSV)
+    # runs table (CSV)
     pd.DataFrame([{'Task': task, 'Model': r['Model'], 'Seed': r['Seed'], 'Val_F1': r['Val_MacroF1'],
                    'Best_epoch': r['Best_epoch'], **{k: v for k, v in r['metrics'].items()}}
                   for m in models for r in R[m]]).to_csv(out / task / 'all_runs.csv', index=False)
@@ -3138,13 +3114,13 @@ def analyse_task(a, out, task, models, data, splits, info, edge):
     return X
 
 
-# ============================================================================= plots
+# Plots
 def make_plots(X, data, a):
     set_style()
     task, models, fig_dir, y = X['task'], X['models'], X['fig_dir'], X['y']
     col = model_colors(models)
     order = [int(i) for i in np.argsort(ORD_RANK)]
-    cls = [short_cls(CLASSES[i]) for i in order]           # severity order
+    cls = [short_label(CLASSES[i]) for i in order]           # severity order
     figs = []
     pc = X['per_class']
     # 1 per-class F1 and recall
@@ -3222,7 +3198,7 @@ def make_plots(X, data, a):
             ax.errorbar(ranks[0], 0, xerr=[[0], [fr['cd']]], color=INK, capsize=4, lw=1.5)
             ax.text(ranks[0] + fr['cd'], 0.35, f' CD = {fr["cd"]:.2f}', fontsize=7, va='center')
         ax.set_xlabel('Mean rank over seeds (1 = best macro-F1)')
-        ax.set_title(f'Friedman χ² = {f(fr["chi2"], ".2f")}, p = {pfmt(fr["p"])}', fontsize=9)
+        ax.set_title(f'Friedman χ² = {fmt_number(fr["chi2"], ".2f")}, p = {fmt_p_value(fr["p"])}', fontsize=9)
         fig.tight_layout()
         p = fig_dir / 'friedman_ranks.png'
         fig.savefig(p, dpi=150)
@@ -3259,7 +3235,7 @@ def make_plots(X, data, a):
             if sel.sum() >= 5:
                 xs.append(conf[sel].mean())
                 ys.append(ok[sel].mean())
-        ax.plot(xs, ys, 'o-', color=col[m], label=f'{m} (ECE {f(X["overall"][m]["ECE"][0], ".3f")})')
+        ax.plot(xs, ys, 'o-', color=col[m], label=f'{m} (ECE {fmt_number(X["overall"][m]["ECE"][0], ".3f")})')
     ax.plot([0, 1], [0, 1], '--', color=INK2, lw=0.8)
     ax.set_xlabel('Confidence')
     ax.set_ylabel('Accuracy')
@@ -3350,9 +3326,9 @@ def make_plots(X, data, a):
     return figs
 
 
-# ============================================================================= report
+# Report
 # Per-seed test results of the v4 Kaggle run (official Falah test set, 4 classes, seeds 42-46, val-frac 0.15):
-# [accuracy, macro-F1, macro-AUROC, F1 Mild, F1 Moderate, F1 Non, F1 VeryMild]. Used ONLY when the v4 output folder
+# [accuracy, macro-F1, macro-AUROC, F1 Mild, F1 Moderate, F1 Non, F1 VeryMild]. Used when the v4 output folder
 # (--baseline-results) is not available; then only seed-paired tests are possible.
 LOGGED_V4 = {
     'TinyViT_5M': {42: [0.9211, 0.9438, 0.9912, 0.947, 1.0, 0.927, 0.902], 43: [0.9531, 0.9606, 0.9958, 0.937, 1.0, 0.965, 0.941], 44: [0.9336, 0.9499, 0.9924, 0.941, 1.0, 0.945, 0.913], 45: [0.9273, 0.9254, 0.989, 0.922, 0.929, 0.941, 0.911], 46: [0.9516, 0.9611, 0.9966, 0.944, 1.0, 0.96, 0.941]},
@@ -3369,15 +3345,15 @@ LOGGED_V4 = {
 LOGGED_KEYS = ('acc', 'f1', 'auroc', 'F1|Mild', 'F1|Moderate', 'F1|Non', 'F1|VeryMild')
 
 
-def logged_valid(a):
+def matches_baseline_protocol(a):
     return (a.source == 'hf' and a.mri_split == 'official' and not a.merge_moderate and abs(a.val_frac - 0.15) < 1e-9
             and a.split_seed == 42 and a.image_size == 224)
 
 
 def logged_comparison(X, a, imported):
-    """Seed-paired comparison of the proposed model with the v4 per-seed numbers that were NOT imported."""
+    """Compare seed scores when saved baseline predictions are unavailable."""
     P = X['P']
-    if X['task'] != 'mri' or P is None or not logged_valid(a):
+    if X['task'] != 'mri' or P is None or not matches_baseline_protocol(a):
         return None
     R = {r['Seed']: r['metrics'] for r in X['R'][P]}
     rows, tests = [], []
@@ -3393,8 +3369,8 @@ def logged_comparison(X, a, imported):
             sd = d.std(ddof=1)
             tp = float(2 * sps.t.sf(abs(d.mean() / (sd / math.sqrt(len(d)))), len(d) - 1)) if sd > 0 else \
                 (1.0 if d.mean() == 0 else 0.0)
-            rec[f'{key} other %'] = pct(np.mean([per[s][j] for s in seeds]))
-            rec[f'Δ{key} pp'] = pp(d.mean())
+            rec[f'{key} other %'] = fmt_percent(np.mean([per[s][j] for s in seeds]))
+            rec[f'Δ{key} pp'] = fmt_point_change(d.mean())
             rec[f'wins {key}'] = f'{int((d > 0).sum())}/{len(d)}'
             rec[f'p_{key}'] = tp
             rec[f'perm_{key}'] = sign_flip_p(d)
@@ -3405,9 +3381,9 @@ def logged_comparison(X, a, imported):
     for key in ('acc', 'f1'):
         adj = holm([r[f'p_{key}'] for r in rows])
         for r, h in zip(rows, adj):
-            r[f'p Holm ({key})'] = pfmt(h)
-            r[f'p_{key}'] = pfmt(r[f'p_{key}'])
-            r[f'perm_{key}'] = pfmt(r[f'perm_{key}'])
+            r[f'p Holm ({key})'] = fmt_p_value(h)
+            r[f'p_{key}'] = fmt_p_value(r[f'p_{key}'])
+            r[f'perm_{key}'] = fmt_p_value(r[f'perm_{key}'])
     df = pd.DataFrame(rows).rename(columns={'p_acc': 'p t (acc)', 'p_f1': 'p t (F1)', 'perm_acc': 'p sign-flip (acc)',
                                             'perm_f1': 'p sign-flip (F1)'})
     pcs = []
@@ -3420,7 +3396,7 @@ def logged_comparison(X, a, imported):
             vals = [per[s][3:] for s in X['seeds'] if s in per]
         if vals:
             v = np.array(vals)
-            pcs.append({'Model': m, **{k.split('|')[1]: pmp(v[:, i].mean(), v[:, i].std(ddof=1) if len(v) > 1 else np.nan)
+            pcs.append({'Model': m, **{k.split('|')[1]: fmt_percent_sd(v[:, i].mean(), v[:, i].std(ddof=1) if len(v) > 1 else np.nan)
                                        for i, k in enumerate(LOGGED_KEYS[3:])}})
     return df, pd.DataFrame(pcs)
 
@@ -3430,9 +3406,9 @@ def verdict_lines(X, a):
     if not X['has_sort']:
         return ['The proposed model was not run for this task.']
     s = ov[P]
-    L = [f"- **{P}**: accuracy {cip(*s['Acc'][:3])} %, macro-F1 {cip(*s['F1'][:3])} %, AUROC {pm(*s['AUROC'])}, "
-         f"{f(s['Params'] / 1e6, '.2f')} M parameters ({f(s['Active'] / 1e6, '.2f')} M active), "
-         f"{f(s['CPU_1thr_ms'], '.1f')} ms on 1 CPU thread."]
+    L = [f"- **{P}**: accuracy {fmt_percent_ci(*s['Acc'][:3])} %, macro-F1 {fmt_percent_ci(*s['F1'][:3])} %, AUROC {fmt_mean_sd(*s['AUROC'])}, "
+         f"{fmt_number(s['Params'] / 1e6, '.2f')} M parameters ({fmt_number(s['Active'] / 1e6, '.2f')} M active), "
+         f"{fmt_number(s['CPU_1thr_ms'], '.1f')} ms on 1 CPU thread."]
     bb = X['best_base']
     byb = {c['B']: c for c in X['comps'] if c['Metric'] == 'f1' and c['Family'].startswith('primary')}
     bya = {c['B']: c for c in X['comps'] if c['Metric'] == 'acc' and c['Family'].startswith('secondary')}
@@ -3441,11 +3417,11 @@ def verdict_lines(X, a):
         if c is None or ca is None:
             continue
         tag = ' (best baseline by validation F1)' if b == bb else ''
-        lat = (f(ov[b]['CPU_1thr_ms'] / s['CPU_1thr_ms'], '.2f') if np.isfinite(s['CPU_1thr_ms']) and
+        lat = (fmt_number(ov[b]['CPU_1thr_ms'] / s['CPU_1thr_ms'], '.2f') if np.isfinite(s['CPU_1thr_ms']) and
                np.isfinite(ov[b]['CPU_1thr_ms']) else 'n/a')
-        L.append(f"- vs **{b}**{tag}: ΔF1 {pp_ci(c['mean_diff'], c['hier_lo'], c['hier_hi'])} pp ({c['Effect']}), "
-                 f"Δacc {pp_ci(ca['mean_diff'], ca['hier_lo'], ca['hier_hi'])} pp ({ca['Effect']}); parameters "
-                 f"{f(ov[b]['Params'] / max(1, s['Params']), '.2f')}x {P}; latency {lat}x {P}.")
+        L.append(f"- vs **{b}**{tag}: ΔF1 {fmt_point_change_ci(c['mean_diff'], c['hier_lo'], c['hier_hi'])} pp ({c['Effect']}), "
+                 f"Δacc {fmt_point_change_ci(ca['mean_diff'], ca['hier_lo'], ca['hier_hi'])} pp ({ca['Effect']}); parameters "
+                 f"{fmt_number(ov[b]['Params'] / max(1, s['Params']), '.2f')}x {P}; latency {lat}x {P}.")
     beaten = [b for b in X['base'] if bya.get(b) and bya[b]['mean_diff'] > 0 and byb.get(b) and byb[b]['mean_diff'] > 0]
     reliable = [b for b in X['base'] if byb.get(b) and byb[b]['Effect'] == 'reliable' and byb[b]['mean_diff'] > 0]
     if X['base']:
@@ -3461,7 +3437,7 @@ def verdict_lines(X, a):
                  f"{hurts or 'none'}, unresolved against {neutral or 'none'}.")
     if task == 'mri':
         hit = s['Acc'][0] >= 0.995
-        L.append(f"- Accuracy ≥ 99.5% target: {P} mean {pct(s['Acc'][0])} % → **{'met' if hit else 'not met'}**"
+        L.append(f"- Accuracy ≥ 99.5% target: {P} mean {fmt_percent(s['Acc'][0])} % → **{'met' if hit else 'not met'}**"
                  + ('' if a.patient_mri else ' (image-level protocol: NOT a patient-level accuracy)') + '.')
     return L
 
@@ -3532,8 +3508,8 @@ def write_task_section(X, a):
         for k in ('f1', 'acc'):
             r = fr[k]
             ranks = ', '.join(f'{m} {rk:.2f}' for m, rk in sorted(zip(r['models'], r['mean_rank']), key=lambda t: t[1]))
-            L.append(f"- {METRIC_NAME[k]}: χ² = {f(r['chi2'], '.2f')}, p = {pfmt(r['p'])}; Nemenyi CD (α = 0.05) "
-                     f"= {f(r['cd'], '.2f')}; mean ranks: {ranks}.")
+            L.append(f"- {METRIC_NAME[k]}: χ² = {fmt_number(r['chi2'], '.2f')}, p = {fmt_p_value(r['p'])}; Nemenyi CD (α = 0.05) "
+                     f"= {fmt_number(r['cd'], '.2f')}; mean ranks: {ranks}.")
         L.append('')
     if len(X['t_mc']):
         L += ['### Seed-ensemble McNemar tests', '', md_table(X['t_ens']), '', md_table(X['t_mc']), '',
@@ -3545,11 +3521,11 @@ def write_task_section(X, a):
         bits = []
         if 'route_jaccard' in d:
             bits.append(f"routing overlap of the deepest tokens between two inputs (Jaccard) {d['route_jaccard']:.2f} "
-                        f"(random routing {f(d['route_jaccard_random'], '.2f')}, identical routing 1.00); same class "
-                        f"{f(d['route_jaccard_within_class'], '.2f')} vs different class "
-                        f"{f(d['route_jaccard_between_class'], '.2f')}")
+                        f"(random routing {fmt_number(d['route_jaccard_random'], '.2f')}, identical routing 1.00); same class "
+                        f"{fmt_number(d['route_jaccard_within_class'], '.2f')} vs different class "
+                        f"{fmt_number(d['route_jaccard_between_class'], '.2f')}")
         if 'route_all_dF1' in d:
-            bits.append(f"routing switched off at inference (all tokens, all recursions): ΔF1 {pp(d['route_all_dF1'])} pp")
+            bits.append(f"routing switched off at inference (all tokens, all recursions): ΔF1 {fmt_point_change(d['route_all_dF1'])} pp")
         if 'expert_util' in d:
             bits.append('routed-expert utilisation ' + ' / '.join(f'{u:.2f}' for u in d['expert_util']))
         if m == 'AXIS' and X['R'][m] and X['R'][m][0]['diag'].get('sym_beta') is not None:
@@ -3559,7 +3535,7 @@ def write_task_section(X, a):
         if 'sym_gamma' in d:
             bits.append(f"symmetry branch scale |γ| = {d['sym_gamma']:.3f}")
         if 'bn_gap' in d and abs(d['bn_gap']) > 0.05:
-            bits.append(f"**BatchNorm warning**: val F1 changes by {pp(d['bn_gap'])} pp with batch statistics "
+            bits.append(f"**BatchNorm warning**: val F1 changes by {fmt_point_change(d['bn_gap'])} pp with batch statistics "
                         "(running statistics may be miscalibrated)")
         if bits:
             L.append(f'- **{m}**: ' + '; '.join(bits) + '.')
@@ -3603,8 +3579,8 @@ def write_report(all_X, a, out, t_start, imported=None):
             P = X['P']
             s = X['overall'][P]
             bb = X['best_base']
-            L.append(f"- **{TASK_TITLE[X['task']]}**: {P} accuracy {pct(s['Acc'][0])} %, macro-F1 {pct(s['F1'][0])} % "
-                     + (f"vs best baseline {bb} {pct(X['overall'][bb]['Acc'][0])} % / {pct(X['overall'][bb]['F1'][0])} %"
+            L.append(f"- **{TASK_TITLE[X['task']]}**: {P} accuracy {fmt_percent(s['Acc'][0])} %, macro-F1 {fmt_percent(s['F1'][0])} % "
+                     + (f"vs best baseline {bb} {fmt_percent(X['overall'][bb]['Acc'][0])} % / {fmt_percent(X['overall'][bb]['F1'][0])} %"
                         if bb else '')
                      + (' (image-level protocol)' if X['task'] == 'mri' and not a.patient_mri else ''))
     L.append('')
@@ -3625,8 +3601,8 @@ def write_report(all_X, a, out, t_start, imported=None):
     return out / 'report.md'
 
 
-# ============================================================================= preparation / preflight
-def prep_key(a, task):
+# Preparation / preflight
+def preparation_cache_key(a, task):
     keys = (['source', 'manifest', 'data_dir', 'patient_regex', 'max_per_patient', 'merge_moderate', 'mri_split',
              'keep_cross_split_duplicates', 'near_bits', 'near_mse', 'near_min_std', 'image_size', 'external_dir',
              'external_manifest', 'external_patient_regex', 'external_max_per_patient']
@@ -3644,19 +3620,19 @@ def prepare_all(a, out):
     if 'mri' in a.task_list:
         d = out / 'mri'
         kp = d / 'prep_key.txt'
-        if kp.exists() and kp.read_text() == prep_key(a, 'mri') and (d / 'prepared.npz').exists():
+        if kp.exists() and kp.read_text() == preparation_cache_key(a, 'mri') and (d / 'prepared.npz').exists():
             log('[mri] reusing prepared data (same data/split settings)')
             infos['mri'] = json.loads((d / 'data_info.json').read_text())
         else:
             _, _, infos['mri'] = prepare_mri(a, out)
-            kp.write_text(prep_key(a, 'mri'))
+            kp.write_text(preparation_cache_key(a, 'mri'))
     tads = [t for t in a.task_list if t.startswith('tadpole')]
     if tads:
         todo = []
         for t in tads:
             d = out / t
             kp = d / 'prep_key.txt'
-            if kp.exists() and kp.read_text() == prep_key(a, t) and (d / 'prepared.npz').exists():
+            if kp.exists() and kp.read_text() == preparation_cache_key(a, t) and (d / 'prepared.npz').exists():
                 log(f'[{t}] reusing prepared data')
                 infos[t] = json.loads((d / 'data_info.json').read_text())
             else:
@@ -3664,7 +3640,7 @@ def prepare_all(a, out):
         if todo:
             for t, (_, _, info) in prepare_tadpole(a, out, todo).items():
                 infos[t] = info
-                (out / t / 'prep_key.txt').write_text(prep_key(a, t))
+                (out / t / 'prep_key.txt').write_text(preparation_cache_key(a, t))
     return infos
 
 
@@ -3770,7 +3746,7 @@ def import_v4_runs(a, out, data, splits):
     return imported, ckpts, edge
 
 
-# ============================================================================= self-test (synthetic data, CPU)
+# Self-test (synthetic data, CPU)
 def _synth_brain(rng, stage, size, slice_k, asym):
     """Toy axial slice: skull ring, brain ellipse, two ventricles whose size and left-right asymmetry grow with
     the stage, plus noise. Stage: 0 normal .. 3 most severe."""
@@ -3858,10 +3834,10 @@ def unit_tests():
     configure_task('mri')
     y = rng.integers(0, NC, 400)
     pr = np.where(rng.random(400) < 0.7, y, rng.integers(0, NC, 400))
-    m = cm_metrics(confusion_np(y, pr))
+    m = metrics_from_confusion_matrix(confusion_matrix_np(y, pr))
     P, Rr, F1, _ = precision_recall_fscore_support(y, pr, labels=list(range(NC)), zero_division=0)
     for k, c in enumerate(CLASSES):
-        s = short_cls(c)
+        s = short_label(c)
         assert abs(m[f'P|{s}'] - P[k]) < 1e-9 and abs(m[f'R|{s}'] - Rr[k]) < 1e-9 and abs(m[f'F1|{s}'] - F1[k]) < 1e-9
         tn = ((y != k) & (pr != k)).sum()
         assert abs(m[f'S|{s}'] - tn / (y != k).sum()) < 1e-9
@@ -3919,7 +3895,7 @@ def unit_tests():
         assert not META_PAT.search(col) and tad_family(col) != 'cognitive', col
     for col in ('CDRSB', 'MMSE', 'ADAS13', 'RAVLT_immediate', 'FAQ', 'MOCA', 'EcogPtMem'):
         assert tad_family(col) == 'cognitive', col
-    # AXIS: zero-initialised attention branch -> each exit equals its GAP + linear head at initialisation
+    # Before training, the attention branch should leave the pooled logits unchanged.
     cfg_ax = dict(cfg, axis_backbone='efficientnet_b0', exit_stage=4, drop_path=0.1, attn_queries=4)
     ax = build_model('mri', 'AXIS', cfg_ax, {}, False).eval()
     xx = torch.randn(2, 3, 64, 64)
@@ -3983,9 +3959,9 @@ def self_test(a0):
     common = ['--source', 'dir', '--data-dir', str(sd / 'mri'), '--patient-regex', r'(OAS1_\d+)', '--image-size', '64',
               '--epochs', '2', '--seeds', '42,43', '--bootstrap', '200', '--no-pretrained', '--edge-runs', '5',
               '--sort-dim', '32', '--parallel', '2']
-    # 1) a "v4-style" run of baselines + SORT (stands in for the user's earlier Kaggle run)
+    # Create baseline predictions for the import checks.
     main(parse_args(common + ['--mri-models', 'EfficientNet_B0,SqueezeNet_1.1,SORT', '--out', str(sd / 'v4')]))
-    # 2) the AXIS run that imports them (+ one control) and a TADPOLE regression check
+    # Reuse the same splits for AXIS and its control.
     ax_args = common + ['--mri-models', 'AXIS,B0-recipe', '--baseline-results', str(sd / 'v4'),
                         '--out', str(sd / 'axis')]
     main(parse_args(ax_args))
@@ -4000,30 +3976,30 @@ def self_test(a0):
     imp = json.loads((sd / 'axis' / 'mri' / 'runs' / 'EfficientNet_B0_seed42.json').read_text())
     orig = json.loads((sd / 'v4' / 'mri' / 'runs' / 'EfficientNet_B0_seed42.json').read_text())
     assert imp['test_pred'] == orig['test_pred'], 'import changed the predictions (test order should be identical)'
-    # 3) a mismatching split must refuse the import
+    # Reject baseline predictions from a different split.
     bad = common + ['--mri-models', 'AXIS', '--baseline-results', str(sd / 'v4'), '--out', str(sd / 'axis_bad'),
                     '--val-frac', '0.25', '--skip-edge']
     main(parse_args(bad))
     assert 'Baseline runs imported' not in (sd / 'axis_bad' / 'report.md').read_text()
-    # 4) TADPOLE path still works (regression check, two quick models)
+    # Check the tabular workflow separately.
     main(parse_args(['--tasks', 'tadpole_bio', '--tadpole-csv', str(sd / 'TADPOLE_D1_D2.csv'), '--seeds', '42,43',
                      '--tab-epochs', '3', '--bootstrap', '200', '--tab-models', 'LogReg,SORT', '--sort-tab-dim', '32',
                      '--tad-min-coverage', '0.3', '--skip-edge', '--parallel', '1', '--out', str(sd / 'tad')]))
-    # 5) official-split path (HF-style uids, no patient IDs), preparation only
+    # Exercise the official split without patient IDs.
     def fake_sources(spec):
         r2 = np.random.default_rng(5)
         for sp, n in (('train', 160), ('test', 40)):
             for i in range(n):
                 lab = i % 4
-                yield f'{sp}_{i:05d}', to_scheme(lab), None, Image.fromarray(
+                yield f'{sp}_{i:05d}', map_class_index(lab), None, Image.fromarray(
                     _synth_brain(r2, [2, 3, 0, 1][lab], 64, i, 0.1))
     g = globals()
-    real = g['iter_sources']
-    g['iter_sources'] = fake_sources
+    real = g['iter_mri_samples']
+    g['iter_mri_samples'] = fake_sources
     try:
         main(parse_args(['--seeds', '42,43', '--out', str(sd / 'out_hf'), '--preflight-only', '--image-size', '64']))
     finally:
-        g['iter_sources'] = real
+        g['iter_mri_samples'] = real
     sp = load_splits(sd / 'out_hf' / 'mri' / 'splits.npz', [42, 43])
     d2 = Data.load(sd / 'out_hf' / 'mri' / 'prepared.npz')
     assert all(u.startswith('test_') for u in d2.uid[sp[42]['test']]) and \
@@ -4032,7 +4008,7 @@ def self_test(a0):
     return sd
 
 
-# ============================================================================= main
+# Main
 def main(a):
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -4092,15 +4068,15 @@ def main(a):
         if X['has_sort']:
             P = X['P']
             s = X['overall'][P]
-            log(f"  {X['task']}: {P} acc {pct(s['Acc'][0])}% F1 {pct(s['F1'][0])}% | per-class F1 " + ', '.join(
-                f"{short_cls(c)} {pct(v)}" for c, v in zip(CLASSES_OF(X), [
-                    X['st'].ci(P, 'F1|' + short_cls(c))[0] for c in CLASSES_OF(X)])))
+            log(f"  {X['task']}: {P} acc {fmt_percent(s['Acc'][0])}% F1 {fmt_percent(s['F1'][0])}% | per-class F1 " + ', '.join(
+                f"{short_label(c)} {fmt_percent(v)}" for c, v in zip(task_class_names(X), [
+                    X['st'].ci(P, 'F1|' + short_label(c))[0] for c in task_class_names(X)])))
             if X['best_base']:
                 b = X['overall'][X['best_base']]
-                log(f"     best baseline {X['best_base']}: acc {pct(b['Acc'][0])}% F1 {pct(b['F1'][0])}%")
+                log(f"     best baseline {X['best_base']}: acc {fmt_percent(b['Acc'][0])}% F1 {fmt_percent(b['F1'][0])}%")
 
 
-def CLASSES_OF(X):
+def task_class_names(X):
     configure_task(X['task'], MERGE)
     return CLASSES
 
