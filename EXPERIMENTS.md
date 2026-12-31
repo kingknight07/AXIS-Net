@@ -19,7 +19,7 @@ The original run used two Tesla T4 GPUs. Allow network access for the dataset an
 
 ```bash
 python -m pip freeze > environment.txt
-python study.py --tasks mri --mri-models AXIS --seeds 42,43,44,45,46 --epochs 40 --patience 10 --val-frac 0.15 --out axis_results
+python alzheimer_axis_kaggle.py --tasks mri --mri-models AXIS --seeds 42,43,44,45,46 --epochs 40 --patience 10 --val-frac 0.15 --out axis_results
 ```
 
 Both exits receive class-weighted cross-entropy with label smoothing. The terminal classifier teaches the intermediate exit at temperature 2. Training uses sharpness-aware minimization (ρ = 0.05) and an exponential moving average of weights.
@@ -35,9 +35,9 @@ Inspect `axis_results/report.md` and `axis_results/mri/final_AXIS.pt`. The recor
 ## Controls and contributions
 
 ```bash
-python study.py --tasks mri --mri-models AXIS,B0-recipe,AXIS-noAttn,AXIS-noSD,AXIS-noSAM --seeds 42,43,44,45,46 --out controls_results
+python alzheimer_axis_kaggle.py --tasks mri --mri-models AXIS,B0-recipe,AXIS-noAttn,AXIS-noSD,AXIS-noSAM --seeds 42,43,44,45,46 --out controls_results
 ```
 
 These are optional experiments. `AXIS-noSD` removes the intermediate head along with distillation, so it cannot isolate the effect of distillation alone. The script retains earlier SORT and tabular experiment support. Explicitly selecting `--tasks mri` keeps this study on MRI data.
 
-For comparisons, share the command, commit, split counts, seed-level metrics and hardware. Report batch size, thread count and exit rate with latency. Use only trusted local artifacts for baseline comparisons. Run `python smoke_test.py` before submitting a change and exclude scans, private data and credentials from issues and pull requests.
+For comparisons, share the command, commit, split counts, seed-level metrics and hardware. Report batch size, thread count and exit rate with latency. Use only trusted local artifacts for baseline comparisons. Exclude scans, private data and credentials from issues and pull requests.

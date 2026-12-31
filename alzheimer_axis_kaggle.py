@@ -28,8 +28,8 @@ Controls for the paper (run later, same seeds): --mri-models AXIS,B0-recipe,AXIS
   (B0-recipe = plain EfficientNet-B0 trained with the AXIS recipe: shows how much is architecture vs recipe).
 
 Kaggle (GPU T4 x2, Internet ON):
-    !python study.py --baseline-results /kaggle/input/<v4-output>/sort_results
-    !python study.py --self-test              (synthetic data, CPU, no downloads)
+    !python alzheimer_axis_kaggle.py --baseline-results /kaggle/input/<v4-output>/sort_results
+    !python alzheimer_axis_kaggle.py --self-test              (synthetic data, CPU, no downloads)
 Research code; not for diagnosis or clinical decision support.
 """
 import argparse
@@ -208,7 +208,7 @@ def _csv(s): return [x.strip() for x in str(s).split(',') if x.strip()]
 
 def parse_args(argv=None):
     root = _default_root()
-    p = argparse.ArgumentParser(description='AXIS-Net study: MRI + TADPOLE, multi-seed, per-class statistics')
+    p = argparse.ArgumentParser(description='SORT study: MRI + TADPOLE, multi-seed, per-class statistics')
     t = p.add_argument_group('tasks')
     t.add_argument('--tasks', default='auto', help='comma list of mri,tadpole_full,tadpole_bio; auto = mri (+ both '
                    'TADPOLE tasks when the CSV is given or found under /kaggle/input)')

@@ -2,7 +2,7 @@
 
 **Adaptive-Exit, Inter-Hemispheric Symmetry Network for Resource-Efficient Alzheimer’s MRI Slice-Level Staging**
 
-[Study code](study.py) · [Dataset](https://huggingface.co/datasets/Falah/Alzheimer_MRI) · [Seed-level results](results.csv) · [Experiment guide](EXPERIMENTS.md)
+[Original AXIS-Net notebook and training logs](axisnet.ipynb) ? [Training script](alzheimer_axis_kaggle.py) · [Dataset](https://huggingface.co/datasets/Falah/Alzheimer_MRI) · [Seed-level results](results.csv) · [Experiment guide](EXPERIMENTS.md)
 
 Can an MRI classifier skip the last stages of EfficientNet-B0 on confident predictions? Across five seeds, AXIS-Net routed **85.3%** of test slices through its first exit on average. Mean accuracy fell by **0.03 percentage points** compared with full-depth inference.
 
@@ -36,7 +36,11 @@ In a separate **64-slice CPU benchmark**, mean latency fell from 47.65 to 37.98 
 
 > **Research use only.** The dataset lacks patient identifiers. Similar slices from one person could occur across splits even after duplicate checks. These results measure slice classification and cannot establish diagnostic performance on new patients. Only 15 test slices belong to the Moderate Demented class.
 
-## Run locally
+## Train AXIS-Net
+
+Open [axisnet.ipynb](axisnet.ipynb) to inspect the original five-seed run and its output. To repeat it on Kaggle, enable GPU acceleration and Internet access, then run the AXIS-Net cell. The Python script below contains the same code.
+
+### Local setup
 
 Use 64-bit Python 3.10 or 3.11. Linux is recommended for the CPU profiler, which uses the Unix `resource` module.
 
@@ -46,14 +50,13 @@ cd AXIS-Net
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
-python smoke_test.py
 ```
 
-On Windows PowerShell, activate with `.\.venv\Scripts\Activate.ps1`. The smoke test uses random inputs and weights. To download the dataset, audit the splits and train one seed, run
+On Windows PowerShell, activate with `.\.venv\Scripts\Activate.ps1`. To download the dataset, audit the splits and train one seed, run
 
 ```bash
-python study.py --tasks mri --preflight-only --out audit_results
-python study.py --tasks mri --mri-models AXIS --seeds 42 --out trial_results
+python alzheimer_axis_kaggle.py --tasks mri --preflight-only --out audit_results
+python alzheimer_axis_kaggle.py --tasks mri --mri-models AXIS --seeds 42 --out trial_results
 ```
 
 See the [experiment guide](EXPERIMENTS.md) for the five-seed run, controls, calibration and reporting guidelines. This repository contains the v5 research pipeline extracted from the study notebook. MRI files and trained checkpoints are excluded.
