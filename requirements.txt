@@ -1,0 +1,10 @@
+torch
+torchvision
+timm>=1.0.12
+numpy
+scipy
+scikit-learn
+pandas
+matplotlib
+Pillow>=10
+datasets
